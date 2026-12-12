@@ -1453,6 +1453,7 @@ class Runtime : public RuntimeBase, public HandleRootOwner {
 
 #ifdef HERMES_ENABLE_SHARED_HEAP
   friend class SharedGC;
+  friend class SharedSlot;
   friend struct SharedHeapTestAccess;
   std::shared_ptr<SharedGC> sharedGC_;
 
@@ -1462,6 +1463,7 @@ class Runtime : public RuntimeBase, public HandleRootOwner {
       sharedObjectBoxes_;
   bool sharedObjectBoxesNeedPrune_{false};
 
+  SharedGCCell *registeredSharedCell(Handle<BoxedSharedObject> box);
   void pruneSharedObjectBoxes();
   void registerSharedBoxLocked(SharedGCCell *cell, Handle<BoxedSharedObject> box);
 

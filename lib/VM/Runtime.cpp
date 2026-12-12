@@ -497,6 +497,13 @@ Runtime::Runtime(
 }
 
 #ifdef HERMES_ENABLE_SHARED_HEAP
+SharedGCCell *Runtime::registeredSharedCell(Handle<BoxedSharedObject> box) {
+  auto *local = *box;
+  if (!local || local->registeredBy_ != this || !sharedGC_)
+    return nullptr;
+  return local->getSharedCell();
+}
+
 void Runtime::pruneSharedObjectBoxes() {
   std::lock_guard<std::mutex> lock(sharedGC_->mtx_);
   // Erasing during iteration is safe on DenseMap.
@@ -539,7 +546,9 @@ void Runtime::registerSharedBoxLocked(
       (it == sharedObjectBoxes_.end() || !it->second.getNoBarrierUnsafe()) &&
       "a second box for one cell breaks strict equality on it");
 #endif
+  assert(!box->registeredBy_ && "cannot transfer a local box");
   sharedObjectBoxes_[cell].set(*this, *box);
+  box->registeredBy_ = this;
 }
 
 std::shared_ptr<Runtime> Runtime::create(
