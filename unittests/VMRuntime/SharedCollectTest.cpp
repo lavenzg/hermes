@@ -21,6 +21,39 @@ using namespace hermes::vm;
 
 namespace {
 
+TEST(SharedCollectTest, LateRootsSurviveBulkPruningAndAnEmptySource) {
+  constexpr uint32_t count = 513;
+  auto gc = std::make_shared<SharedGC>(1 << 20);
+  auto rt = Runtime::create(kTestRTConfig, gc);
+  GCScope outer{*rt};
+  auto source = rt->makeHandle(gc->makeBoxed<SharedArray>(*rt, count));
+  for (uint32_t i = 0; i < count; ++i) {
+    GCScope inner{*rt};
+    auto target = rt->makeHandle(gc->makeBoxed<SharedArray>(*rt, 0));
+    ASSERT_TRUE(SharedArray::setElement(*rt, source, i, target));
+  }
+  rt->collect("unbox children");
+  rt->pruneSharedObjectBoxesIfNeeded();
+  ASSERT_EQ(1u, rt->sharedObjectBoxCountSlow());
+  gc->beginCycle();
+  for (uint32_t i = 0; i < count; ++i) {
+    EXPECT_TRUE(SharedArray::getElement(*rt, source, i));
+    EXPECT_TRUE(SharedArray::clearElement(*rt, source, i));
+  }
+  rt->collect("drop acquired children");
+  rt->pruneSharedObjectBoxesIfNeeded();
+  EXPECT_EQ(1u, rt->sharedObjectBoxCountSlow());
+  EXPECT_EQ(count, gc->pendingCountSlow());
+  EXPECT_EQ(1u, gc->drainMarkWorklist());
+  EXPECT_FALSE(gc->tryClose());
+  EXPECT_EQ(count, gc->drainMarkWorklist());
+  EXPECT_TRUE(gc->tryClose());
+  gc->sweep();
+  EXPECT_EQ(1u + count, gc->liveCellCountSlow());
+  gc->collect();
+  EXPECT_EQ(1u, gc->liveCellCountSlow());
+}
+
 TEST(SharedCollectTest, ReclaimsAnUnreachableCycle) {
   auto group = std::make_shared<SharedGC>(1 << 20);
   auto rt = Runtime::create(kTestRTConfig, group);
@@ -153,6 +186,71 @@ TEST(SharedCollectTest, ExplicitCollectorsSerialize) {
   collect();
   other.join();
   EXPECT_EQ(0u, gc.footprint());
+}
+
+#ifdef HERMES_SLOW_DEBUG
+TEST(SharedCollectTest, DistinguishesFreedSlotsAndUnmappedRegions) {
+  auto gc = std::make_shared<SharedGC>(1 << 20);
+  auto rt = Runtime::create(kTestRTConfig, gc);
+  GCScope scope{*rt};
+  auto survivor = rt->makeHandle(gc->makeBoxed<SharedArray>(*rt, 1));
+  auto *slot = SharedArray::create(*gc, 1);
+  auto *region = SharedArray::create(*gc, 2048);
+  ASSERT_TRUE(*survivor);
+  ASSERT_TRUE(slot && region);
+  ASSERT_EQ(2u, gc->regionCountSlow());
+  gc->collect();
+  ASSERT_EQ(1u, gc->regionCountSlow());
+  // Only the test helper can create these invalid keys. The verifier must
+  // reject each by address without reading the dead cell itself.
+  for (auto *cell : {slot, region}) {
+    auto stale = rt->makeHandle(BoxedSharedObject::create(*rt, cell));
+    SharedHeapTestAccess::bind(*rt, cell, stale);
+  }
+  EXPECT_EQ(2u, gc->countDanglingKeys());
+}
+
+TEST(SharedCollectTest, ValidationWalkIncludesChildrenOfMarkedBirths) {
+  auto gc = std::make_shared<SharedGC>(1 << 20);
+  auto rt = Runtime::create(kTestRTConfig, gc);
+  GCScope scope{*rt};
+  auto *child = SharedArray::create(*gc, 0);
+  gc->beginCycle();
+  auto owner = rt->makeHandle(gc->makeBoxed<SharedArray>(*rt, 1));
+  // Bypass the production contract to ensure the verifier is independent.
+  auto *array = static_cast<SharedArray *>(owner->getSharedCell());
+  array->set(0, SharedValue::encodePointer(child));
+  EXPECT_EQ(1u, gc->countReachableUnmarked());
+  ASSERT_TRUE(SharedArray::clearElement(*rt, owner, 0));
+  EXPECT_EQ(0u, gc->countReachableUnmarked());
+  ASSERT_TRUE(gc->tryClose());
+  gc->collect();
+  EXPECT_EQ(0u, gc->countDanglingKeys());
+}
+#endif
+
+TEST(SharedCollectTest, AReusedAddressGetsANewIdentity) {
+  auto gc = std::make_shared<SharedGC>(1 << 20);
+  auto rt = Runtime::create(kTestRTConfig, gc);
+  GCScope outer{*rt};
+  auto anchor = rt->makeHandle(gc->makeBoxed<SharedArray>(*rt, 1));
+  SharedGCCell *address;
+  {
+    GCScope inner{*rt};
+    auto old = rt->makeHandle(gc->makeBoxed<SharedArray>(*rt, 1));
+    address = old->getSharedCell();
+    ASSERT_TRUE(SharedArray::setElement(*rt, old, 0, anchor));
+  }
+  rt->collect("drop old box");
+  rt->pruneSharedObjectBoxesIfNeeded();
+  gc->collect();
+  EXPECT_EQ(nullptr, rt->findBoxForSharedCell(address));
+  auto next = rt->makeHandle(gc->makeBoxed<SharedArray>(*rt, 1));
+  EXPECT_EQ(address, next->getSharedCell());
+  EXPECT_EQ(*next, rt->findBoxForSharedCell(address));
+  EXPECT_FALSE(SharedArray::getElement(*rt, next, 0));
+  gc->collect();
+  EXPECT_EQ(2u, gc->liveCellCountSlow());
 }
 
 } // namespace

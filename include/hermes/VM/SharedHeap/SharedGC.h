@@ -353,6 +353,20 @@ class SharedGC {
   // Held across the entire cycle. Never acquire it while holding mtx_.
   std::mutex cycleMtx_;
   bool marksArePartial_{false};
+#ifdef HERMES_SLOW_DEBUG
+  /// \return the header of every mapped region, sorted by address.
+  /// \pre mtx_ is held.
+  std::vector<const SegmentHeader *> regionsByAddressLocked() const;
+
+  /// \return whether \p cell is the base of an allocated slot in one of
+  ///   \p regions. Reads only the region headers, never \p cell itself, so it
+  ///   is safe on a pointer to memory that has been freed or unmapped.
+  /// \pre mtx_ is held, and \p regions came from regionsByAddressLocked.
+  static bool isAllocatedLocked(
+      const std::vector<const SegmentHeader *> &regions,
+      const SharedGCCell *cell);
+#endif
+
   struct MarkAcceptor;
   std::vector<SharedGCCell *> worklist_;
 
@@ -453,6 +467,17 @@ class SharedGC {
 
 #ifndef UNIT_TEST
  private:
+#endif
+#ifdef HERMES_SLOW_DEBUG
+  /// Called at successful close with mtx_ held, before any keys can vanish.
+  size_t countReachableUnmarkedLocked() const;
+#ifdef UNIT_TEST
+  size_t countReachableUnmarked() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return countReachableUnmarkedLocked();
+  }
+#endif
+  size_t countDanglingKeys() const;
 #endif
   bool tryClose();
   void beginCycle();
