@@ -21,6 +21,43 @@ using namespace hermes::vm;
 
 namespace {
 
+TEST(SharedCollectTest, LateRootsSurviveBulkPruningAndAnEmptySource) {
+  constexpr uint32_t count = 513;
+  auto gc = std::make_shared<SharedGC>(1 << 20);
+  auto rt = Runtime::create(kTestRTConfig, gc);
+  struct : public Locals {
+    PinnedValue<BoxedSharedObject> source;
+    PinnedValue<BoxedSharedObject> target;
+  } lv;
+  LocalsRAII lraii{*rt, &lv};
+  lv.source = gc->makeBoxed<SharedArray>(*rt, count);
+  for (uint32_t i = 0; i < count; ++i) {
+    lv.target = gc->makeBoxed<SharedArray>(*rt, 0);
+    ASSERT_TRUE(SharedArray::setElement(*rt, lv.source, i, lv.target));
+    lv.target = nullptr;
+  }
+  rt->collect("unbox children");
+  rt->pruneSharedObjectBoxesIfNeeded();
+  ASSERT_EQ(1u, rt->sharedObjectBoxCountSlow());
+  gc->beginCycle();
+  for (uint32_t i = 0; i < count; ++i) {
+    EXPECT_TRUE(SharedArray::getElement(*rt, lv.source, i));
+    EXPECT_TRUE(SharedArray::clearElement(*rt, lv.source, i));
+  }
+  rt->collect("drop acquired children");
+  rt->pruneSharedObjectBoxesIfNeeded();
+  EXPECT_EQ(1u, rt->sharedObjectBoxCountSlow());
+  EXPECT_EQ(count, gc->pendingCountSlow());
+  EXPECT_EQ(1u, gc->drainMarkWorklist());
+  EXPECT_FALSE(gc->tryClose());
+  EXPECT_EQ(count, gc->drainMarkWorklist());
+  EXPECT_TRUE(gc->tryClose());
+  gc->sweep();
+  EXPECT_EQ(1u + count, gc->liveCellCountSlow());
+  gc->collect();
+  EXPECT_EQ(1u, gc->liveCellCountSlow());
+}
+
 TEST(SharedCollectTest, ReclaimsAnUnreachableCycle) {
   auto group = std::make_shared<SharedGC>(1 << 20);
   auto rt = Runtime::create(kTestRTConfig, group);
@@ -167,6 +204,81 @@ TEST(SharedCollectTest, ExplicitCollectorsSerialize) {
   collect();
   other.join();
   EXPECT_EQ(0u, gc.footprint());
+}
+
+#ifdef HERMES_SLOW_DEBUG
+TEST(SharedCollectTest, DistinguishesFreedSlotsAndUnmappedRegions) {
+  auto gc = std::make_shared<SharedGC>(1 << 20);
+  auto rt = Runtime::create(kTestRTConfig, gc);
+  struct : public Locals {
+    PinnedValue<BoxedSharedObject> survivor;
+    PinnedValue<BoxedSharedObject> staleSlot;
+    PinnedValue<BoxedSharedObject> staleRegion;
+  } lv;
+  LocalsRAII lraii{*rt, &lv};
+  lv.survivor = gc->makeBoxed<SharedArray>(*rt, 1);
+  auto *slot = SharedArray::create(*gc, 1);
+  auto *region = SharedArray::create(*gc, 2048);
+  ASSERT_TRUE(*lv.survivor);
+  ASSERT_TRUE(slot && region);
+  ASSERT_EQ(2u, gc->regionCountSlow());
+  gc->collect();
+  ASSERT_EQ(1u, gc->regionCountSlow());
+  // Only the test helper can create these invalid keys. The verifier must
+  // reject each by address without reading the dead cell itself.
+  lv.staleSlot = BoxedSharedObject::create(*rt, slot);
+  SharedHeapTestAccess::bind(*rt, slot, lv.staleSlot);
+  lv.staleRegion = BoxedSharedObject::create(*rt, region);
+  SharedHeapTestAccess::bind(*rt, region, lv.staleRegion);
+  EXPECT_EQ(2u, gc->countDanglingKeys());
+}
+
+TEST(SharedCollectTest, ValidationWalkIncludesChildrenOfMarkedBirths) {
+  auto gc = std::make_shared<SharedGC>(1 << 20);
+  auto rt = Runtime::create(kTestRTConfig, gc);
+  struct : public Locals {
+    PinnedValue<BoxedSharedObject> owner;
+  } lv;
+  LocalsRAII lraii{*rt, &lv};
+  auto *child = SharedArray::create(*gc, 0);
+  gc->beginCycle();
+  lv.owner = gc->makeBoxed<SharedArray>(*rt, 1);
+  // Bypass the production contract to ensure the verifier is independent.
+  auto *array = static_cast<SharedArray *>(lv.owner->getSharedCell());
+  array->set(0, SharedValue::encodePointer(child));
+  EXPECT_EQ(1u, gc->countReachableUnmarked());
+  ASSERT_TRUE(SharedArray::clearElement(*rt, lv.owner, 0));
+  EXPECT_EQ(0u, gc->countReachableUnmarked());
+  ASSERT_TRUE(gc->tryClose());
+  gc->collect();
+  EXPECT_EQ(0u, gc->countDanglingKeys());
+}
+#endif
+
+TEST(SharedCollectTest, AReusedAddressGetsANewIdentity) {
+  auto gc = std::make_shared<SharedGC>(1 << 20);
+  auto rt = Runtime::create(kTestRTConfig, gc);
+  struct : public Locals {
+    PinnedValue<BoxedSharedObject> anchor;
+    PinnedValue<BoxedSharedObject> next;
+    PinnedValue<BoxedSharedObject> old;
+  } lv;
+  LocalsRAII lraii{*rt, &lv};
+  lv.anchor = gc->makeBoxed<SharedArray>(*rt, 1);
+  lv.old = gc->makeBoxed<SharedArray>(*rt, 1);
+  auto *address = lv.old->getSharedCell();
+  ASSERT_TRUE(SharedArray::setElement(*rt, lv.old, 0, lv.anchor));
+  lv.old = nullptr;
+  rt->collect("drop old box");
+  rt->pruneSharedObjectBoxesIfNeeded();
+  gc->collect();
+  EXPECT_EQ(nullptr, rt->findBoxForSharedCell(address));
+  lv.next = gc->makeBoxed<SharedArray>(*rt, 1);
+  EXPECT_EQ(address, lv.next->getSharedCell());
+  EXPECT_EQ(*lv.next, rt->findBoxForSharedCell(address));
+  EXPECT_FALSE(SharedArray::getElement(*rt, lv.next, 0));
+  gc->collect();
+  EXPECT_EQ(2u, gc->liveCellCountSlow());
 }
 
 } // namespace
