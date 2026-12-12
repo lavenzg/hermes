@@ -12,7 +12,9 @@
 #include "hermes/VM/HeapAlign.h"
 #include "hermes/VM/SharedHeap/SharedGCCell.h"
 
+#include "hermes/VM/SharedHeap/SharedRootBarrier.h"
 #include "llvh/ADT/ArrayRef.h"
+#include "llvh/ADT/DenseSet.h"
 #include "llvh/ADT/ilist_node.h"
 #include "llvh/ADT/simple_ilist.h"
 #include "llvh/Support/MathExtras.h"
@@ -345,6 +347,10 @@ class SharedGC {
   //===--------------------------------------------------------------------===//
   // State
 
+  // Mutators can only append to pending while holding mtx_. They never
+  // touch the collector's private worklist or mark an existing cell.
+  SharedRootBarrier<llvh::DenseSet<SharedGCCell *>> barrier_;
+  bool marksArePartial_{false};
   struct MarkAcceptor;
   std::vector<SharedGCCell *> worklist_;
 
@@ -443,6 +449,8 @@ class SharedGC {
 #ifndef UNIT_TEST
  private:
 #endif
+  void beginCycle();
+  void abortCycle();
   void markRoots(llvh::ArrayRef<SharedGCCell *> roots);
   size_t drainMarkWorklist();
 
@@ -518,6 +526,11 @@ class SharedGC {
   }
 
 #ifdef UNIT_TEST
+  size_t pendingCountSlow() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return barrier_.pending().size();
+  }
+
   size_t runtimeCountSlow() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return runtimes_.size();
