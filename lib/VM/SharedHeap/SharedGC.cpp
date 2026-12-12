@@ -381,6 +381,13 @@ bool SharedGC::tryClose() {
           [&](SharedGCCell *cell) { acceptor.accept(cell); },
           [&] { return worklist_.empty(); }))
     return false;
+#ifdef HERMES_SLOW_DEBUG
+  // Prune and detach must not change the root set between close and the
+  // independent walk. Rooted stores can still update atomic slots.
+  assert(
+      countReachableUnmarkedLocked() == 0 &&
+      "reachable cell missed by marking");
+#endif
   marksArePartial_ = false;
   return true;
 }
@@ -391,7 +398,11 @@ size_t SharedGC::collect() {
   do {
     drainMarkWorklist();
   } while (!tryClose());
-  return sweep();
+  const size_t released = sweep();
+#ifdef HERMES_SLOW_DEBUG
+  assert(countDanglingKeys() == 0 && "a box key was swept");
+#endif
+  return released;
 }
 
 void SharedGC::abortCycle() {
@@ -407,6 +418,88 @@ void SharedGC::markRoots(llvh::ArrayRef<SharedGCCell *> roots) {
   for (auto *root : roots)
     acceptor.accept(root);
 }
+
+#ifdef HERMES_SLOW_DEBUG
+std::vector<const SharedGC::SegmentHeader *> SharedGC::regionsByAddressLocked()
+    const {
+  std::vector<const SegmentHeader *> regions;
+  for (const auto &pg : segments_)
+    for (const SegmentHeader &hdr : pg.all)
+      regions.push_back(&hdr);
+  for (const SegmentHeader &hdr : largeRegions_)
+    regions.push_back(&hdr);
+  // std::less, not <, which gives unrelated pointers no order.
+  std::sort(regions.begin(), regions.end(), std::less<const SegmentHeader *>());
+  return regions;
+}
+
+bool SharedGC::isAllocatedLocked(
+    const std::vector<const SegmentHeader *> &regions,
+    const SharedGCCell *cell) {
+  // A cell starts in the first segment of its region, and a region's header
+  // sits at that segment's base.
+  const auto addr = reinterpret_cast<uintptr_t>(cell);
+  const auto *base =
+      reinterpret_cast<const SegmentHeader *>(addr & ~(kSegmentSize - 1));
+  auto it = std::lower_bound(
+      regions.begin(), regions.end(), base, std::less<const SegmentHeader *>());
+  if (it == regions.end() || *it != base)
+    return false;
+  const SegmentHeader *hdr = *it;
+  const uintptr_t first = reinterpret_cast<uintptr_t>(hdr) + kPayloadOffset;
+  if (addr < first || (addr - first) % hdr->stride != 0)
+    return false;
+  const uintptr_t i = (addr - first) / hdr->stride;
+  return i < hdr->numCells && hdr->allocBits.at(i);
+}
+
+size_t SharedGC::countReachableUnmarkedLocked() const {
+  std::vector<SharedGCCell *> worklist;
+  for (const auto *runtime : runtimes_)
+    for (const auto &entry : runtime->sharedObjectBoxes_)
+      worklist.push_back(entry.first);
+  const std::vector<const SegmentHeader *> regions = regionsByAddressLocked();
+
+  /// Queues every cell the visitor hands it. The walk keeps its own visited
+  /// set rather than reading marks, because the mark acceptor stops at a
+  /// marked cell, and a cell born during the cycle is marked and never traced.
+  struct Queue {
+    std::vector<SharedGCCell *> &cells;
+    void accept(SharedGCCell *cell) {
+      cells.push_back(cell);
+    }
+  } queue{worklist};
+
+  llvh::DenseSet<const SharedGCCell *> visited;
+  size_t lost = 0;
+  while (!worklist.empty()) {
+    SharedGCCell *cell = worklist.back();
+    worklist.pop_back();
+    if (!visited.insert(cell).second)
+      continue;
+    // Checked before anything reads the cell: one lost in an earlier cycle
+    // has been freed, and its memory may be unmapped.
+    if (!isAllocatedLocked(regions, cell)) {
+      ++lost;
+      continue;
+    }
+    if (!isMarked(cell))
+      ++lost;
+    markCell(queue, cell);
+  }
+  return lost;
+}
+
+size_t SharedGC::countDanglingKeys() const {
+  std::lock_guard<std::mutex> lk(mtx_);
+  const std::vector<const SegmentHeader *> regions = regionsByAddressLocked();
+  size_t dangling = 0;
+  for (const auto *runtime : runtimes_)
+    for (const auto &entry : runtime->sharedObjectBoxes_)
+      dangling += !isAllocatedLocked(regions, entry.first);
+  return dangling;
+}
+#endif
 
 size_t SharedGC::drainMarkWorklist() {
   MarkAcceptor acceptor{*this};
