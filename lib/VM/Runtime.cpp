@@ -549,6 +549,7 @@ void Runtime::registerSharedBoxLocked(
   assert(!box->registeredBy_ && "cannot transfer a local box");
   sharedObjectBoxes_[cell].set(*this, *box);
   box->registeredBy_ = this;
+  sharedGC_->barrier_.acquired(cell);
 }
 
 std::shared_ptr<Runtime> Runtime::create(
