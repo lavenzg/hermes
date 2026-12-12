@@ -41,6 +41,10 @@
 #include "hermes/VM/SingleObject.h"
 #include "hermes/VM/StaticHUtils.h"
 
+#ifdef HERMES_ENABLE_SHARED_HEAP
+#include "hermes/VM/BoxedSharedObject.h"
+#endif
+
 #include "llvh/ADT/DenseSet.h"
 #include "llvh/ADT/ScopeExit.h"
 
