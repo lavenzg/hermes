@@ -14,15 +14,14 @@ namespace hermes {
 namespace vm {
 
 void BoxedSharedObjectBuildMeta(const GCCell *cell, Metadata::Builder &mb) {
-  // The local GC must skip sharedCell_, or it would decode the shared address
-  // as a GCSmallHermesValue.
+  // Skip both native pointers. The last field must fit in the reserved slots.
   constexpr unsigned kOverlapSlots =
       JSObject::numOverlapSlots<BoxedSharedObject>();
   static_assert(
       offsetof(BoxedSharedObject, sharedCell_) + sizeof(SharedGCCell *) <=
           offsetof(JSObjectAndDirectProps, directProps_) +
               kOverlapSlots * sizeof(GCSmallHermesValue),
-      "the overlap slots must cover sharedCell_");
+      "the overlap slots must cover the registration and shared address");
   mb.addJSObjectOverlapSlots(kOverlapSlots);
   JSObjectBuildMeta(cell, mb);
   mb.setVTable(&BoxedSharedObject::vt);

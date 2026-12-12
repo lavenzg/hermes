@@ -17,11 +17,14 @@
 
 #include <cassert>
 #include <cstdint>
-#include <new>
 #include <limits>
+#include <new>
 
 namespace hermes {
 namespace vm {
+
+template <typename T>
+class Handle;
 
 /// A fixed-length array of shared slots.
 ///
@@ -84,6 +87,18 @@ class SharedArray final
     return length_;
   }
 
+  /// Access an element through a local, registered box for this array.
+  static bool setElement(
+      Runtime &runtime,
+      Handle<BoxedSharedObject> owner,
+      uint32_t index,
+      Handle<BoxedSharedObject> target);
+  static bool clearElement(
+      Runtime &runtime,
+      Handle<BoxedSharedObject> owner,
+      uint32_t index);
+
+#ifdef UNIT_TEST
   SharedValue at(uint32_t i) const {
     assert(i < length_ && "index out of range");
     return data()[i];
@@ -93,18 +108,26 @@ class SharedArray final
     assert(i < length_ && "index out of range");
     data()[i].set(v);
   }
+#endif
 
   /// Elements are contiguous, so a tracer walks length() of them from here.
-  SharedValue *begin() {
+  const SharedValue *begin() const {
     return data();
   }
-  SharedValue *end() {
+  const SharedValue *end() const {
     return data() + length_;
   }
 
  private:
   /// makeA placement-news this; nothing else should.
   friend class SharedGC;
+
+  friend class SharedSlot;
+
+  /// Select live storage only after SharedSlot checks the owner's kind.
+  SharedValue *slotAt(uint32_t index) {
+    return index < length_ ? &data()[index] : nullptr;
+  }
 
   explicit SharedArray(uint32_t length) : length_(length) {
     // Start the lifetime of each atomic even when reusing a dirty slot.

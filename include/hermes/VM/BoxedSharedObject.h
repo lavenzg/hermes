@@ -33,7 +33,6 @@ class BoxedSharedObject final : public JSObject {
 
 #ifndef UNIT_TEST
  private:
-  friend class Runtime;
   friend class SharedGC;
 #endif
   /// Create an unbound local wrapper.
@@ -72,6 +71,13 @@ class BoxedSharedObject final : public JSObject {
       : JSObject(runtime, nullptr, *clazz) {}
 
  private:
+  friend class Runtime;
+
+  /// Written once on map insertion. Only a dead box can be pruned, so
+  /// a strong local handle keeps this registration valid through a store.
+  /// The runtime outlives its local heap and this pointer never moves.
+  const Runtime *registeredBy_{nullptr};
+
   /// Raw pointer to the cell in the shared heap. Local GC will not trace this.
   /// Instead, it's provided as roots to the collector of the shared heap. It
   /// can never be invalid as long as this boxed object is alive.
