@@ -460,6 +460,9 @@ class SharedGC {
 #endif
 
   //===--------------------------------------------------------------------===//
+  template <typename Acceptor>
+  static void markCell(Acceptor &acceptor, SharedGCCell *cell);
+
 #ifndef UNIT_TEST
  private:
 #endif
