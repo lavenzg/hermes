@@ -90,6 +90,8 @@ namespace vm {
 // External forward declarations.
 #ifdef HERMES_ENABLE_SHARED_HEAP
 class SharedGC;
+class SharedGCCell;
+class BoxedSharedObject;
 #endif
 class CodeBlock;
 class Environment;
@@ -271,6 +273,25 @@ class Runtime : public RuntimeBase, public HandleRootOwner {
   static std::shared_ptr<Runtime> create(const RuntimeConfig &runtimeConfig);
 
 #ifdef HERMES_ENABLE_SHARED_HEAP
+#ifndef UNIT_TEST
+ private:
+#endif
+  void pruneSharedObjectBoxesIfNeeded() {
+    if (LLVM_UNLIKELY(sharedObjectBoxesNeedPrune_))
+      pruneSharedObjectBoxes();
+  }
+
+  /// The address is a lookup key only. A miss must reload the owner's slot
+  /// under the group mutex before creating a new root.
+  BoxedSharedObject *findBoxForSharedCell(SharedGCCell *cell);
+
+ public:
+#ifdef UNIT_TEST
+  size_t sharedObjectBoxCountSlow() const {
+    return sharedObjectBoxes_.size();
+  }
+#endif
+
   /// Attach only after local initialization, before publishing the runtime.
   static std::shared_ptr<Runtime> create(
       const RuntimeConfig &config,
@@ -1447,7 +1468,19 @@ class Runtime : public RuntimeBase, public HandleRootOwner {
   std::vector<WeakRoot<JSFinalizationRegistry>> finalizationRegistries_{};
 
 #ifdef HERMES_ENABLE_SHARED_HEAP
+  friend class SharedGC;
+  friend struct SharedHeapTestAccess;
   std::shared_ptr<SharedGC> sharedGC_;
+
+  // Only this runtime modifies the map. The shared collector reads keys
+  // under the group mutex. Local GC updates only the disjoint weak values.
+  llvh::DenseMap<SharedGCCell *, WeakRoot<BoxedSharedObject>>
+      sharedObjectBoxes_;
+  bool sharedObjectBoxesNeedPrune_{false};
+
+  void pruneSharedObjectBoxes();
+  void registerSharedBoxLocked(SharedGCCell *cell, Handle<BoxedSharedObject> box);
+
 #endif
 
   /// @name Private VM State

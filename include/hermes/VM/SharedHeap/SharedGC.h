@@ -342,6 +342,7 @@ class SharedGC {
   // State
 
   friend class Runtime;
+  friend struct SharedHeapTestAccess;
   /// Membership and all root changes are ordered by the allocation mutex.
   std::vector<Runtime *> runtimes_;
   void attach(Runtime *runtime);
