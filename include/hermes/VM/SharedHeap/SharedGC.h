@@ -350,6 +350,8 @@ class SharedGC {
   // Mutators can only append to pending while holding mtx_. They never
   // touch the collector's private worklist or mark an existing cell.
   SharedRootBarrier<llvh::DenseSet<SharedGCCell *>> barrier_;
+  // Held across the entire cycle. Never acquire it while holding mtx_.
+  std::mutex cycleMtx_;
   bool marksArePartial_{false};
   struct MarkAcceptor;
   std::vector<SharedGCCell *> worklist_;
@@ -408,6 +410,9 @@ class SharedGC {
   explicit SharedGC(size_t maxSize);
   ~SharedGC();
 
+  /// Return the number of bytes released to the OS.
+  size_t collect();
+
   SharedGC(const SharedGC &) = delete;
   SharedGC &operator=(const SharedGC &) = delete;
 
@@ -449,13 +454,13 @@ class SharedGC {
 #ifndef UNIT_TEST
  private:
 #endif
+  bool tryClose();
   void beginCycle();
   void abortCycle();
   void markRoots(llvh::ArrayRef<SharedGCCell *> roots);
   size_t drainMarkWorklist();
 
-  /// Free every unmarked cell and clear the mark on every survivor, so that
-  /// starting the next cycle costs a single store.
+  /// Free unmarked cells. Begin also resets marks after late births or abort.
   ///
   /// Allocation may run concurrently; sweeping may not. The sweeper claims a
   /// segment by setting beingSwept and then rewrites its bitmaps without the
