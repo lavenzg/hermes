@@ -22,6 +22,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -29,6 +31,7 @@
 #include <limits>
 #include <mutex>
 #include <new>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -62,6 +65,33 @@ class PseudoHandle;
 /// corrupted.
 class SharedGC {
  public:
+  struct CollectorConfig {
+    /// How far the footprint grows, in mapped bytes, past what the last sweep
+    /// left before the footprint alone makes a cycle due: less if half the
+    /// remaining budget is less.
+    size_t minTriggerBytes = size_t{4} << 20;
+    /// The least time from the end of one cycle to the start of the next.
+    /// The gap is also at least as long as the last cycle took, which keeps
+    /// the collector busy at most half the time. Capped at a year.
+    std::chrono::milliseconds minGap{100};
+    /// The longest a group that keeps changing goes between cycles. Capped
+    /// at a year.
+    std::chrono::milliseconds maxGap{30000};
+
+    // Bound both ends before converting milliseconds to the finer units
+    // of steady_clock. Even a very negative duration can overflow there.
+    static std::chrono::milliseconds boundedGap(std::chrono::milliseconds gap) {
+      constexpr std::chrono::milliseconds kYear = std::chrono::hours(24 * 365);
+      return std::clamp(gap, std::chrono::milliseconds::zero(), kYear);
+    }
+
+    std::chrono::steady_clock::duration gapAfter(
+        std::chrono::steady_clock::duration elapsed) const {
+      return std::max<std::chrono::steady_clock::duration>(
+          boundedGap(minGap), elapsed);
+    }
+  };
+
   //===--------------------------------------------------------------------===//
   // Segment geometry
 
@@ -351,7 +381,46 @@ class SharedGC {
   // touch the collector's private worklist or mark an existing cell.
   SharedRootBarrier<llvh::DenseSet<SharedGCCell *>> barrier_;
   // Held across the entire cycle. Never acquire it while holding mtx_.
-  std::mutex cycleMtx_;
+  mutable std::mutex cycleMtx_;
+  const size_t maxSize_;
+  SharedGC(size_t maxSize, const CollectorConfig &config, bool startCollector);
+  size_t nextTriggerBytes(size_t footprint) const;
+  void noteHeapChangeLocked();
+  void wakeCollector();
+  void runCollector();
+
+  /// Bumped at the end of every collect().
+  std::atomic<uint64_t> cycleCount_{0};
+
+  /// The footprint at which createRegion wakes the collector thread, set by
+  /// collect() after its sweep, by nextTriggerBytes.
+  std::atomic<size_t> triggerBytes_{std::numeric_limits<size_t>::max()};
+
+  /// Set when the budget refuses a reservation or a mapping fails, and cleared
+  /// when a cycle begins. While set, a cycle is due.
+  std::atomic<bool> starved_{false};
+
+  /// Allocation, root pruning and detach arm the timer. The next cycle
+  /// clears this flag under the same mutex. While set, a cycle is due
+  /// once maxGap has passed since the last one ended.
+  std::atomic<bool> changedSinceCycle_{false};
+
+  /// When the collector thread starts a cycle.
+  const CollectorConfig collectorConfig_;
+
+  /// Whether this heap has a collector thread.
+  const bool hasCollector_;
+
+  /// What the collector thread sleeps on, and the guard for stopCollector_.
+  /// Taken under mtx_ to wake the thread, which never holds it
+  /// while collecting, so nothing is ever taken after it.
+  std::mutex collectorMtx_;
+  std::condition_variable collectorCv_;
+  /// Set by the destructor to stop the collector thread.
+  bool stopCollector_{false};
+
+  std::thread collectorThread_;
+
   bool marksArePartial_{false};
 #ifdef HERMES_SLOW_DEBUG
   /// \return the header of every mapped region, sorted by address.
@@ -391,7 +460,6 @@ class SharedGC {
   /// UNIT_TEST overload of sweep() sets it.
   const std::function<void()> *sweepHook_{nullptr};
 
-  const size_t maxSize_;
   std::atomic<size_t> footprint_{0};
 
 #ifndef NDEBUG
@@ -420,8 +488,8 @@ class SharedGC {
         std::numeric_limits<uint32_t>::max() - kSegmentSize + 1);
   }
 
-  /// \param maxSize the group-wide budget in mapped bytes.
   explicit SharedGC(size_t maxSize);
+  SharedGC(size_t maxSize, const CollectorConfig &config);
   ~SharedGC();
 
   /// Return the number of bytes released to the OS.
@@ -556,6 +624,14 @@ class SharedGC {
   }
 
 #ifdef UNIT_TEST
+  uint64_t cycleCountSlow() const {
+    return cycleCount_.load(std::memory_order_acquire);
+  }
+
+  size_t triggerBytesSlow() const {
+    return triggerBytes_.load(std::memory_order_relaxed);
+  }
+
   size_t pendingCountSlow() const {
     std::lock_guard<std::mutex> lock(mtx_);
     return barrier_.pending().size();
@@ -568,6 +644,8 @@ class SharedGC {
 
   /// \return the number of allocated slots. Walks every region.
   size_t liveCellCountSlow() const {
+    // A background sweep updates liveCells outside mtx_ on a claimed region.
+    std::lock_guard<std::mutex> cycleLock(cycleMtx_);
     std::lock_guard<std::mutex> lk(mtx_);
     size_t n = 0;
     for (const auto &pg : segments_)

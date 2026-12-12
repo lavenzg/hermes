@@ -16,7 +16,19 @@
 namespace hermes {
 namespace vm {
 
-SharedGC::SharedGC(size_t maxSize) : maxSize_(maxSize) {
+SharedGC::SharedGC(size_t maxSize)
+    : SharedGC(maxSize, CollectorConfig{}, /*startCollector*/ false) {}
+
+SharedGC::SharedGC(size_t maxSize, const CollectorConfig &collector)
+    : SharedGC(maxSize, collector, /*startCollector*/ true) {}
+
+SharedGC::SharedGC(
+    size_t maxSize,
+    const CollectorConfig &config,
+    bool startCollector)
+    : maxSize_(maxSize),
+      collectorConfig_(config),
+      hasCollector_(startCollector) {
   // Checked once here rather than on every region: vm_allocate_aligned asserts
   // both the size and the alignment against the OS page size, so a segment
   // smaller than a page cannot be mapped at all on a 64 KiB-page kernel. In
@@ -26,6 +38,9 @@ SharedGC::SharedGC(size_t maxSize) : maxSize_(maxSize) {
       kSegmentSize % oscompat::page_size() == 0 &&
       "kSegmentSize must be a multiple of OS pages, or vm_allocate_aligned "
       "cannot honour the request");
+  triggerBytes_.store(nextTriggerBytes(0), std::memory_order_relaxed);
+  if (hasCollector_)
+    collectorThread_ = std::thread([this] { runCollector(); });
 }
 
 void SharedGC::attach(Runtime *runtime) {
@@ -41,9 +56,19 @@ void SharedGC::detach(Runtime *runtime) {
   auto it = std::find(runtimes_.begin(), runtimes_.end(), runtime);
   assert(it != runtimes_.end());
   runtimes_.erase(it);
+  noteHeapChangeLocked();
 }
 
 SharedGC::~SharedGC() {
+  if (hasCollector_) {
+    {
+      std::lock_guard<std::mutex> lk(collectorMtx_);
+      stopCollector_ = true;
+    }
+    collectorCv_.notify_one();
+    collectorThread_.join();
+  }
+
   assert(runtimes_.empty() && "attached runtimes own the group");
   // No attached runtime remains. A fresh rootless cycle also handles
   // allocations made after the last sweep and any earlier aborted cycle.
@@ -72,15 +97,27 @@ SharedGC::Segment *SharedGC::createRegion(
 
   size_t cur = footprint_.load(std::memory_order_relaxed);
   do {
-    if (LLVM_UNLIKELY(bytes > maxSize_ - cur))
+    if (LLVM_UNLIKELY(bytes > maxSize_ - cur)) {
+      // A cycle may free enough for the caller's next attempt. Only the first
+      // refusal since a cycle began wakes the thread; the rest find it due.
+      if (!starved_.exchange(true, std::memory_order_relaxed))
+        wakeCollector();
       return nullptr;
+    }
   } while (!footprint_.compare_exchange_weak(
       cur, cur + bytes, std::memory_order_relaxed, std::memory_order_relaxed));
+  // Only the reservation that crosses the trigger wakes the thread. After a
+  // cycle, the thread itself checks a footprint already past the new one.
+  const size_t trigger = triggerBytes_.load(std::memory_order_relaxed);
+  if (cur < trigger && cur + bytes >= trigger)
+    wakeCollector();
 
   auto res = oscompat::vm_allocate_aligned(bytes, kSegmentSize);
   if (LLVM_UNLIKELY(!res)) {
     // Restore the footprint.
     footprint_.fetch_sub(bytes, std::memory_order_relaxed);
+    if (!starved_.exchange(true, std::memory_order_relaxed))
+      wakeCollector();
     return nullptr;
   }
   oscompat::vm_name(*res, bytes, "hermes-shared");
@@ -120,6 +157,8 @@ void *SharedGC::finishAlloc(SegmentHeader *hdr, uint32_t i) {
   hdr->allocBits.set(i, true);
   ++hdr->liveCells;
   hdr->nextFreeHint = i + 1;
+
+  noteHeapChangeLocked();
 
   // Mark even between close and sweep.
   setCellMarkBit(static_cast<SharedGCCell *>(mem));
@@ -347,6 +386,8 @@ void SharedGC::beginCycle() {
   std::lock_guard<std::mutex> lock(mtx_);
   assert(!barrier_.marking() && worklist_.empty());
   marksArePartial_ = true;
+  changedSinceCycle_.store(false, std::memory_order_relaxed);
+  starved_.store(false, std::memory_order_relaxed);
   auto reset = [](SegmentList &list) {
     for (auto &region : list)
       for (auto &word : region.markWords)
@@ -396,7 +437,96 @@ size_t SharedGC::collect() {
 #ifdef HERMES_SLOW_DEBUG
   assert(countDanglingKeys() == 0 && "a box key was swept");
 #endif
+  {
+    // Serialize the sample and threshold update with createRegion. Otherwise
+    // a reservation between them could cross only the new threshold and
+    // leave the background thread asleep after an explicit collection.
+    std::lock_guard<std::mutex> lock(mtx_);
+    triggerBytes_.store(
+        nextTriggerBytes(footprint_.load(std::memory_order_relaxed)),
+        std::memory_order_relaxed);
+  }
+  cycleCount_.fetch_add(1, std::memory_order_release);
   return released;
+}
+
+size_t SharedGC::nextTriggerBytes(size_t footprint) const {
+  // In 64 bits, so that doubling cannot wrap on a 32-bit host, and the sum
+  // saturates, so that a huge minTriggerBytes cannot wrap on a 64-bit one.
+  const uint64_t left = footprint;
+  const uint64_t minGrowth = collectorConfig_.minTriggerBytes;
+  const uint64_t grown = std::max(
+      left * 2, minGrowth > UINT64_MAX - left ? UINT64_MAX : left + minGrowth);
+  const uint64_t halfway = left + (maxSize_ - left) / 2;
+  const uint64_t trigger = std::min(grown, halfway);
+  // A trigger the footprint already meets would keep a cycle due, and the
+  // thread would collect back to back while nothing happens. That is a full
+  // heap, or an empty one with a minTriggerBytes of 0.
+  if (trigger <= left)
+    return std::numeric_limits<size_t>::max();
+  return static_cast<size_t>(trigger);
+}
+
+void SharedGC::noteHeapChangeLocked() {
+  // All writers, including beginCycle, hold mtx_. Notify only when arming
+  // the timer, so repeated allocations do not contend with its waiter.
+  if (hasCollector_ && !changedSinceCycle_.load(std::memory_order_relaxed)) {
+    changedSinceCycle_.store(true, std::memory_order_relaxed);
+    wakeCollector();
+  }
+}
+
+void SharedGC::wakeCollector() {
+  if (!hasCollector_)
+    return;
+  // The lock, though it guards nothing here, is what keeps this wake from
+  // falling between the thread's look at the state and its sleep.
+  {
+    std::lock_guard<std::mutex> lk(collectorMtx_);
+  }
+  collectorCv_.notify_one();
+}
+
+void SharedGC::runCollector() {
+  oscompat::set_thread_name("hermes-sharedgc");
+  using Clock = std::chrono::steady_clock;
+  // Both clocks start with the thread: a cycle may start at once, and the
+  // time-based trigger measures from here until the first cycle ends.
+  const auto maxGap = CollectorConfig::boundedGap(collectorConfig_.maxGap);
+  Clock::time_point lastEnd = Clock::now();
+  Clock::time_point earliest = lastEnd;
+  std::unique_lock<std::mutex> lk(collectorMtx_);
+  for (;;) {
+    if (stopCollector_)
+      return;
+    const Clock::time_point now = Clock::now();
+    const bool changed = changedSinceCycle_.load(std::memory_order_relaxed);
+    const bool due = footprint_.load(std::memory_order_relaxed) >=
+            triggerBytes_.load(std::memory_order_relaxed) ||
+        starved_.load(std::memory_order_relaxed) ||
+        (changed && now - lastEnd >= maxGap);
+    if (!due) {
+      // With nothing changed since the last cycle there is no time to wake
+      // at. A heap change or shutdown will wake the thread.
+      if (changed)
+        collectorCv_.wait_until(lk, lastEnd + maxGap);
+      else
+        collectorCv_.wait(lk);
+      continue;
+    }
+    if (now < earliest) {
+      // Due already, so only the destructor cuts the gap short.
+      collectorCv_.wait_until(lk, earliest, [this] { return stopCollector_; });
+      continue;
+    }
+    lk.unlock();
+    const Clock::time_point start = Clock::now();
+    collect();
+    const Clock::time_point end = Clock::now();
+    lk.lock();
+    lastEnd = end;
+    earliest = end + collectorConfig_.gapAfter(end - start);
+  }
 }
 
 void SharedGC::abortCycle() {

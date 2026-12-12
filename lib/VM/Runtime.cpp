@@ -550,6 +550,7 @@ PseudoHandle<BoxedSharedObject> Runtime::materializeSharedSlot(
 
 void Runtime::pruneSharedObjectBoxes() {
   std::lock_guard<std::mutex> lock(sharedGC_->mtx_);
+  const size_t before = sharedObjectBoxes_.size();
   // Erasing during iteration is safe on DenseMap.
   for (auto it = sharedObjectBoxes_.begin(), e = sharedObjectBoxes_.end();
        it != e;
@@ -557,6 +558,8 @@ void Runtime::pruneSharedObjectBoxes() {
     if (!it->second.getNoBarrierUnsafe())
       sharedObjectBoxes_.erase(it);
   sharedObjectBoxesNeedPrune_ = false;
+  if (sharedObjectBoxes_.size() != before)
+    sharedGC_->noteHeapChangeLocked();
 }
 
 BoxedSharedObject *Runtime::findBoxForSharedCell(SharedGCCell *cell) {
