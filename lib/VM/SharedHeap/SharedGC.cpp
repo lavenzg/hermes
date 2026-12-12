@@ -5,8 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include "hermes/VM/SharedHeap/SharedGC.h"
 #include "hermes/Support/OSCompat.h"
+#include "hermes/VM/SharedHeap/SharedGC-inline.h"
 
 #include <iterator>
 #include <limits>
@@ -331,6 +331,37 @@ size_t SharedGC::sweep() {
   sweeping_.store(false, std::memory_order_relaxed);
 #endif
   return released;
+}
+
+/// Only the collector claims old cells. Allocators can set neighboring
+/// bits concurrently. A newborn has empty slots and starts marked.
+struct SharedGC::MarkAcceptor {
+  SharedGC &gc;
+
+  void accept(SharedGCCell *cell) {
+    if (SharedGC::isMarked(cell))
+      return;
+    SharedGC::setCellMarkBit(cell);
+    gc.worklist_.push_back(cell);
+  }
+};
+
+void SharedGC::markRoots(llvh::ArrayRef<SharedGCCell *> roots) {
+  MarkAcceptor acceptor{*this};
+  for (auto *root : roots)
+    acceptor.accept(root);
+}
+
+size_t SharedGC::drainMarkWorklist() {
+  MarkAcceptor acceptor{*this};
+  size_t traced = 0;
+  while (!worklist_.empty()) {
+    auto *cell = worklist_.back();
+    worklist_.pop_back();
+    markCell(acceptor, cell);
+    ++traced;
+  }
+  return traced;
 }
 
 } // namespace vm

@@ -12,6 +12,7 @@
 #include "hermes/VM/HeapAlign.h"
 #include "hermes/VM/SharedHeap/SharedGCCell.h"
 
+#include "llvh/ADT/ArrayRef.h"
 #include "llvh/ADT/ilist_node.h"
 #include "llvh/ADT/simple_ilist.h"
 #include "llvh/Support/MathExtras.h"
@@ -344,6 +345,9 @@ class SharedGC {
   //===--------------------------------------------------------------------===//
   // State
 
+  struct MarkAcceptor;
+  std::vector<SharedGCCell *> worklist_;
+
   friend class Runtime;
   friend struct SharedHeapTestAccess;
   /// Membership and all root changes are ordered by the allocation mutex.
@@ -436,6 +440,12 @@ class SharedGC {
   }
 #endif
 
+#ifndef UNIT_TEST
+ private:
+#endif
+  void markRoots(llvh::ArrayRef<SharedGCCell *> roots);
+  size_t drainMarkWorklist();
+
   /// Free every unmarked cell and clear the mark on every survivor, so that
   /// starting the next cycle costs a single store.
   ///
@@ -459,7 +469,7 @@ class SharedGC {
   }
 #endif
 
-  //===--------------------------------------------------------------------===//
+ public:
   template <typename Acceptor>
   static void markCell(Acceptor &acceptor, SharedGCCell *cell);
 
