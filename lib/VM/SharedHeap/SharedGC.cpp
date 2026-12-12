@@ -191,5 +191,131 @@ void *SharedGC::allocLocked(uint32_t cellSize) {
                                                  : allocLargeLocked(cellSize);
 }
 
+bool SharedGC::sweepRegion(SegmentHeader *hdr) {
+  // beingSwept keeps allocation off this region, so the sweeper is its only
+  // reader and writer and every operation below is plain.
+  const size_t strideGranules = hdr->stride >> LogHeapAlign;
+  uint32_t live = 0;
+
+  // Skip to the allocated slots rather than testing every one: a segment that
+  // decayed to a few survivors costs a word scan per free run instead of a
+  // pass per slot. Clearing bit i below cannot disturb the walk, which resumes
+  // at i + 1.
+  for (uint32_t i = hdr->allocBits.findNextSetBitFrom(0); i < hdr->numCells;
+       i = hdr->allocBits.findNextSetBitFrom(i + 1)) {
+    const size_t g = firstGranule() + size_t{i} * strideGranules;
+    std::atomic<uint8_t> &mw = hdr->markWords[g / kBitsPerWord];
+    const uint8_t markMask = static_cast<uint8_t>(1u << (g % kBitsPerWord));
+
+    // One load: beingSwept makes the sweeper the only writer, so the word
+    // cannot change under it.
+    const uint8_t word = mw.load(std::memory_order_relaxed);
+    if (word & markMask) {
+      mw.store(
+          static_cast<uint8_t>(word & ~markMask), std::memory_order_relaxed);
+      ++live;
+    } else {
+      hdr->allocBits.set(i, false);
+    }
+  }
+
+  hdr->liveCells = live;
+  hdr->nextFreeHint = 0;
+  if (live == 0)
+    return true;
+
+#if LLVM_ADDRESS_SANITIZER_BUILD
+  // Poison only reusable slots. Empty regions are unmapped immediately.
+  for (uint32_t i = 0; i < hdr->numCells; ++i) {
+    if (hdr->allocBits.at(i))
+      continue;
+    __asan_poison_memory_region(
+        segmentOf(hdr)->allocRegion + size_t{i} * hdr->stride, hdr->stride);
+  }
+#endif
+  return false;
+}
+
+size_t SharedGC::sweep() {
+#ifndef NDEBUG
+  assert(
+      !sweeping_.exchange(true, std::memory_order_relaxed) &&
+      "sweep() admits one caller at a time");
+#endif
+  size_t released = 0;
+
+  // One segment at a time, not the whole class. The sweeper has to be a
+  // segment's only writer. Flagging one segment leaves every other one
+  // allocatable.
+  auto sweepList = [this, &released](
+                       SegmentList &list, SegmentList::iterator *cursor) {
+    std::unique_lock<std::mutex> lk(mtx_);
+    if (list.empty())
+      return;
+    listBeingSwept_ = &list;
+    // The segment that is last when the walk begins. Allocation only appends,
+    // so stopping here is what keeps a segment mapped mid-sweep out of this
+    // pass.
+    const SegmentList::iterator last = std::prev(list.end());
+
+    // The iterators survive the unlock below: allocation only appends, which
+    // invalidates nothing on an intrusive list, and the sweeper is the only
+    // caller that erases.
+    for (auto it = list.begin();;) {
+      SegmentHeader &hdr = *it;
+      // Read before the erase below, which is the one thing that can leave
+      // `last` dangling, and only when the tail is what emptied.
+      const bool atLast = it == last;
+      hdr.beingSwept = true;
+      lk.unlock();
+
+      const bool emptied = sweepRegion(&hdr);
+
+      lk.lock();
+      hdr.beingSwept = false;
+      if (!emptied) {
+        ++it;
+      } else {
+        const bool cursorHere = cursor && *cursor == it;
+        it = list.erase(it);
+        // Update the cursor to be valid so that when mtx_ is unlocked below,
+        // allocator can still access it correctly.
+        if (cursorHere)
+          *cursor = it;
+        released += size_t{hdr.numSegments} * kSegmentSize;
+        // Returned to the OS rather than pooled. This is the only place we can
+        // shrink the heap without compaction.
+        lk.unlock();
+        releaseRegion(segmentOf(&hdr));
+        lk.lock();
+      }
+      if (LLVM_UNLIKELY(sweepHook_)) {
+        lk.unlock();
+        (*sweepHook_)();
+        lk.lock();
+      }
+      // Already at the last segment (before starting the sweeping), exit.
+      if (atLast)
+        break;
+    }
+
+    // Rewound because this sweep just falsified the cursor's premise that
+    // everything behind it is full. So reset it to the beginning so that freed
+    // space can be reused.
+    if (cursor)
+      *cursor = list.begin();
+    listBeingSwept_ = nullptr;
+  };
+
+  for (uint32_t b = 0; b < SizeBuckets::kNumBuckets; ++b)
+    sweepList(segments_[b].all, &segments_[b].cursor);
+  sweepList(largeRegions_, nullptr);
+
+#ifndef NDEBUG
+  sweeping_.store(false, std::memory_order_relaxed);
+#endif
+  return released;
+}
+
 } // namespace vm
 } // namespace hermes

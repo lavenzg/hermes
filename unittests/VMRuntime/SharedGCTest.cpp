@@ -24,6 +24,13 @@ using namespace hermes::vm;
 /// Ample enough that budget exhaustion is never the thing under test.
 constexpr size_t kAmpleBudget = 8 << 20;
 
+/// Free everything. Two sweeps always suffice: cells are born marked, so the
+/// first clears the mark on whatever survives and the second collects it.
+void drain(SharedGC &gc) {
+  gc.sweep();
+  gc.sweep();
+}
+
 /// A cell that is only its own fields, for the fixed-size half of makeA.
 class TestCell final : public SharedGCCell {
  public:
@@ -71,6 +78,9 @@ class alignas(uint64_t) TestVarCell final : public SharedGCCell {
 struct SharedGCTest : public ::testing::Test {
   SharedGC gc{kAmpleBudget};
 
+  ~SharedGCTest() override {
+    drain(gc);
+  }
 };
 
 using SB = SharedGC::SizeBuckets;
@@ -210,6 +220,39 @@ TEST_F(SharedGCTest, MakeA_OverMaxBucketSize_GetsItsOwnRegion) {
 
   EXPECT_GE(SharedGC::allocatedSize(cell), big);
   EXPECT_EQ(3 * SharedGC::kSegmentSize, gc.footprint());
+  // All three segments go back when the cell is freed.
+  drain(gc);
+  EXPECT_EQ(0u, gc.footprint());
+}
+
+TEST_F(SharedGCTest, MakeA_DuringASweep_ReusesSlotsTheSweepFreed) {
+  // At the budget, an allocation between two regions of a sweep must take a
+  // slot that sweep has freed: it rewinds the bucket's cursor only at the end,
+  // and a new segment would be refused.
+  SharedGC small{2 * SharedGC::kSegmentSize};
+  // Two cells that the second sweep from here frees: the first clears the
+  // marks they were born with.
+  EXPECT_NE(nullptr, small.makeA<TestCell>(sizeof(TestCell), 1u, 1u));
+  EXPECT_NE(nullptr, small.makeA<TestCell>(sizeof(TestCell), 2u, 2u));
+  small.sweep();
+  // Born marked, so they all survive the next sweep: the rest of the first
+  // segment, then a second, until the budget refuses.
+  while (small.makeA<TestCell>(sizeof(TestCell), 3u, 3u)) {
+  }
+  EXPECT_EQ(2 * SharedGC::kSegmentSize, small.footprint());
+
+  bool tried = false;
+  TestCell *during = nullptr;
+  const std::function<void()> afterEachRegion = [&] {
+    if (tried)
+      return;
+    tried = true;
+    during = small.makeA<TestCell>(sizeof(TestCell), 4u, 4u);
+  };
+  small.sweep(afterEachRegion);
+  EXPECT_TRUE(tried);
+  EXPECT_NE(nullptr, during) << "refused with two freed slots in the heap";
+  drain(small);
 }
 
 TEST_F(SharedGCTest, MakeA_RejectsShortRequestsBeforeRounding) {
@@ -244,6 +287,22 @@ TEST_F(SharedGCTest, MakeA_BudgetExhausted_ReturnsNull) {
       small.makeA<TestCell>(sizeof(TestCell), uint64_t{1}, uint64_t{2}));
   // A second size bucket would need a second segment, which the budget refuses.
   EXPECT_EQ(nullptr, small.makeA<TestVarCell>(SB::kMaxBucketSize, uint32_t{0}));
+  drain(small);
+}
+
+TEST_F(SharedGCTest, MakeA_ObeysTheCollector) {
+  auto *live = gc.makeA<TestCell>(sizeof(TestCell), uint64_t{3}, uint64_t{4});
+  auto *dead = gc.makeA<TestCell>(sizeof(TestCell), uint64_t{5}, uint64_t{6});
+  ASSERT_NE(nullptr, live);
+  ASSERT_NE(nullptr, dead);
+
+  ASSERT_EQ(0u, gc.sweep()); // clears the birth marks
+  SharedGC::setCellMarkBit(live);
+  gc.sweep();
+
+  EXPECT_EQ(1u, gc.liveCellCountSlow());
+  EXPECT_EQ(3u, live->a);
+  EXPECT_EQ(4u, live->b);
 }
 
 #ifndef NDEBUG

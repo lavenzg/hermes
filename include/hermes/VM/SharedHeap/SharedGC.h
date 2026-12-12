@@ -331,6 +331,10 @@ class SharedGC {
   /// mtx_.
   void *finishAlloc(SegmentHeader *hdr, uint32_t i);
 
+  /// Sweep one region. \pre hdr->beingSwept is set, which is what makes the
+  /// sweeper its only writer. \return true if it should be released.
+  bool sweepRegion(SegmentHeader *hdr);
+
   //===--------------------------------------------------------------------===//
   // State
 
@@ -410,6 +414,29 @@ class SharedGC {
 #ifndef NDEBUG
   uint32_t nextDebugAllocationId() {
     return debugAllocationId_.fetch_add(1, std::memory_order_relaxed);
+  }
+#endif
+
+  /// Free every unmarked cell and clear the mark on every survivor, so that
+  /// starting the next cycle costs a single store.
+  ///
+  /// Allocation may run concurrently; sweeping may not. The sweeper claims a
+  /// segment by setting beingSwept and then rewrites its bitmaps without the
+  /// lock, so a second sweeper would race the first on the same segment --
+  /// beingSwept excludes allocation, not other sweepers.
+  ///
+  /// Run on the collector thread after tracing completes.
+  /// \return mapped bytes returned to the OS.
+  size_t sweep();
+
+#ifdef UNIT_TEST
+  /// sweep(), calling \p afterEachRegion after each region it sweeps, with
+  /// mtx_ released, so a test can allocate in the middle of a sweep.
+  size_t sweep(const std::function<void()> &afterEachRegion) {
+    sweepHook_ = &afterEachRegion;
+    const size_t released = sweep();
+    sweepHook_ = nullptr;
+    return released;
   }
 #endif
 
