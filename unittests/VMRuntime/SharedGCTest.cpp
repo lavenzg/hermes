@@ -14,6 +14,7 @@
 
 #include <functional>
 #include <limits>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -303,6 +304,22 @@ TEST_F(SharedGCTest, MakeA_ObeysTheCollector) {
   EXPECT_EQ(1u, gc.liveCellCountSlow());
   EXPECT_EQ(3u, live->a);
   EXPECT_EQ(4u, live->b);
+}
+
+TEST(SharedGCTeardownTest, Teardown_FreesCellsLeftInTheHeap) {
+  // Cells in two size buckets and one oversized region, none of them swept.
+  // No runtime is attached, so teardown finds them all unreachable and frees
+  // them, and then checks that the heap is empty.
+  auto heap = std::make_unique<SharedGC>(kAmpleBudget);
+  EXPECT_NE(nullptr, heap->makeA<TestCell>(sizeof(TestCell), 1, 2));
+  EXPECT_NE(nullptr, heap->makeA<TestVarCell>(TestVarCell::sizeFor(8), 8u));
+  const uint32_t oversized =
+      SharedGC::SizeBuckets::kMaxBucketSize / sizeof(uint64_t) + 1;
+  EXPECT_NE(
+      nullptr,
+      heap->makeA<TestVarCell>(TestVarCell::sizeFor(oversized), oversized));
+  EXPECT_EQ(3u, heap->liveCellCountSlow());
+  heap.reset();
 }
 
 #ifndef NDEBUG
