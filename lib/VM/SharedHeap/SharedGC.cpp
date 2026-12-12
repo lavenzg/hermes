@@ -6,6 +6,7 @@
  */
 
 #include "hermes/Support/OSCompat.h"
+#include "hermes/VM/Runtime.h"
 #include "hermes/VM/SharedHeap/SharedGC-inline.h"
 
 #include <iterator>
@@ -253,6 +254,8 @@ bool SharedGC::sweepRegion(SegmentHeader *hdr) {
 }
 
 size_t SharedGC::sweep() {
+  if (marksArePartial_)
+    return 0;
 #ifndef NDEBUG
   assert(
       !sweeping_.exchange(true, std::memory_order_relaxed) &&
@@ -345,6 +348,37 @@ struct SharedGC::MarkAcceptor {
     gc.worklist_.push_back(cell);
   }
 };
+
+void SharedGC::beginCycle() {
+  std::lock_guard<std::mutex> lock(mtx_);
+  assert(!barrier_.marking() && worklist_.empty());
+  marksArePartial_ = true;
+  auto reset = [](SegmentList &list) {
+    for (auto &region : list)
+      for (auto &word : region.markWords)
+        word.store(0, std::memory_order_relaxed);
+  };
+  for (auto &bucket : segments_)
+    reset(bucket.all);
+  reset(largeRegions_);
+
+  // One snapshot across all runtimes. No removal log is needed because
+  // prune and detach cannot pass an unscanned map during this transition.
+  barrier_.begin([&] {
+    MarkAcceptor acceptor{*this};
+    for (const Runtime *runtime : runtimes_)
+      for (const auto &entry : runtime->sharedObjectBoxes_)
+        acceptor.accept(entry.first);
+  });
+}
+
+void SharedGC::abortCycle() {
+  std::lock_guard<std::mutex> lock(mtx_);
+  assert(barrier_.marking());
+  barrier_.abort();
+  worklist_.clear();
+  // Only a subsequent complete cycle can authorize sweeping.
+}
 
 void SharedGC::markRoots(llvh::ArrayRef<SharedGCCell *> roots) {
   MarkAcceptor acceptor{*this};
