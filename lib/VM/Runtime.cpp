@@ -49,6 +49,7 @@
 
 #ifdef HERMES_ENABLE_SHARED_HEAP
 #include "hermes/VM/BoxedSharedObject.h"
+#include "hermes/VM/SharedHeap/SharedGC.h"
 #endif
 
 #ifdef HERMESVM_INTERNAL_JAVASCRIPT_NATIVE
@@ -509,6 +510,24 @@ Runtime::Runtime(
 
   LLVM_DEBUG(llvh::dbgs() << "Runtime initialized\n");
 }
+
+#ifdef HERMES_ENABLE_SHARED_HEAP
+std::shared_ptr<Runtime> Runtime::create(
+    const RuntimeConfig &config,
+    std::shared_ptr<SharedGC> group) {
+  auto rt = create(config);
+  if (group) {
+    rt->sharedGC_ = std::move(group);
+    rt->sharedGC_->attach(rt.get());
+    // Shutdown callbacks and finalizers can still allocate and trigger GC.
+    rt->addPostShutdownDeleter([runtime = rt.get()] {
+      runtime->sharedGC_->detach(runtime);
+      runtime->sharedGC_.reset();
+    });
+  }
+  return rt;
+}
+#endif
 
 Runtime::~Runtime() {
 #if HERMESVM_SAMPLING_PROFILER_AVAILABLE

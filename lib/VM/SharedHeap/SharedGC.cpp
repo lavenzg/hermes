@@ -27,7 +27,23 @@ SharedGC::SharedGC(size_t maxSize) : maxSize_(maxSize) {
       "cannot honour the request");
 }
 
+void SharedGC::attach(Runtime *runtime) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  assert(
+      std::find(runtimes_.begin(), runtimes_.end(), runtime) ==
+      runtimes_.end());
+  runtimes_.push_back(runtime);
+}
+
+void SharedGC::detach(Runtime *runtime) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  auto it = std::find(runtimes_.begin(), runtimes_.end(), runtime);
+  assert(it != runtimes_.end());
+  runtimes_.erase(it);
+}
+
 SharedGC::~SharedGC() {
+  assert(runtimes_.empty() && "attached runtimes own the group");
   auto releaseAll = [this](SegmentList &list) {
     while (!list.empty()) {
       SegmentHeader &hdr = list.front();

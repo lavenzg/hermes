@@ -88,6 +88,9 @@ struct CapturedRange;
 namespace vm {
 
 // External forward declarations.
+#ifdef HERMES_ENABLE_SHARED_HEAP
+class SharedGC;
+#endif
 class CodeBlock;
 class Environment;
 class Interpreter;
@@ -266,6 +269,17 @@ class RuntimeBase : public SHRuntime {
 class Runtime : public RuntimeBase, public HandleRootOwner {
  public:
   static std::shared_ptr<Runtime> create(const RuntimeConfig &runtimeConfig);
+
+#ifdef HERMES_ENABLE_SHARED_HEAP
+  /// Attach only after local initialization, before publishing the runtime.
+  static std::shared_ptr<Runtime> create(
+      const RuntimeConfig &config,
+      std::shared_ptr<SharedGC> group);
+
+  bool isAttachedTo(const SharedGC &group) const {
+    return sharedGC_.get() == &group;
+  }
+#endif
 
   ~Runtime();
 
@@ -1431,6 +1445,10 @@ class Runtime : public RuntimeBase, public HandleRootOwner {
   /// elements are removed, the rest alive JSFinalizationRegistry are iterated
   /// and its `cleanup()` method is called.
   std::vector<WeakRoot<JSFinalizationRegistry>> finalizationRegistries_{};
+
+#ifdef HERMES_ENABLE_SHARED_HEAP
+  std::shared_ptr<SharedGC> sharedGC_;
+#endif
 
   /// @name Private VM State
   /// @{

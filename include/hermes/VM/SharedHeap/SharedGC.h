@@ -28,9 +28,12 @@
 #include <new>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace hermes {
 namespace vm {
+
+class Runtime;
 
 /// A heap shared by several Runtimes on several threads, holding cells that
 /// outlive any one Runtime.
@@ -338,6 +341,12 @@ class SharedGC {
   //===--------------------------------------------------------------------===//
   // State
 
+  friend class Runtime;
+  /// Membership and all root changes are ordered by the allocation mutex.
+  std::vector<Runtime *> runtimes_;
+  void attach(Runtime *runtime);
+  void detach(Runtime *runtime);
+
   /// Guards every allocator-side structure.
   /// Held across cell construction by the typed allocation entry points, so a
   /// shared cell's constructor must not allocate again since this is not
@@ -486,6 +495,11 @@ class SharedGC {
   }
 
 #ifdef UNIT_TEST
+  size_t runtimeCountSlow() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return runtimes_.size();
+  }
+
   /// \return the number of allocated slots. Walks every region.
   size_t liveCellCountSlow() const {
     std::lock_guard<std::mutex> lk(mtx_);
