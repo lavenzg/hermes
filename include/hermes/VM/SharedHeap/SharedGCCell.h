@@ -16,6 +16,18 @@
 namespace hermes {
 namespace vm {
 
+/// Only a kind's concrete type may be published in a runtime's box map.
+/// A layout-compatible test cell with the same tag is not interchangeable.
+template <CellKind>
+struct SharedCellType;
+#define SHARED_CELL_KIND(name)                  \
+  class name;                                   \
+  template <>                                   \
+  struct SharedCellType<CellKind::name##Kind> { \
+    using type = name;                          \
+  };
+#include "hermes/VM/CellKinds.def"
+
 /// Root of the shared-heap cell hierarchy. Deliberately **not** a GCCell, so
 /// that it can't be passed to any existing functions that expect a cell
 /// allocated in the normal heap. Unlike GCCell, SharedGCCell is non-moving,
