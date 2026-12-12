@@ -45,16 +45,10 @@ void SharedGC::detach(Runtime *runtime) {
 
 SharedGC::~SharedGC() {
   assert(runtimes_.empty() && "attached runtimes own the group");
-  auto releaseAll = [this](SegmentList &list) {
-    while (!list.empty()) {
-      SegmentHeader &hdr = list.front();
-      list.pop_front();
-      releaseRegion(segmentOf(&hdr));
-    }
-  };
-  for (auto &pg : segments_)
-    releaseAll(pg.all);
-  releaseAll(largeRegions_);
+  // No attached runtime remains. A fresh rootless cycle also handles
+  // allocations made after the last sweep and any earlier aborted cycle.
+  collect();
+  assert(footprint() == 0 && "rootless collection left mapped regions");
 }
 
 SharedGC::Segment *SharedGC::createRegion(
