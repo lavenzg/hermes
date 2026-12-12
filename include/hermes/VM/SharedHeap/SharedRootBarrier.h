@@ -28,6 +28,19 @@ class SharedRootBarrier {
       pending_.insert(cell);
   }
 
+  /// Drain and close in the same critical section as acquired(). Every
+  /// unsuccessful attempt must have discovered at least one white cell.
+  template <class Accept, class Empty>
+  bool tryClose(Accept accept, Empty empty) {
+    for (auto cell : pending_)
+      accept(cell);
+    pending_.clear();
+    if (!empty())
+      return false;
+    marking_ = false;
+    return true;
+  }
+
   void abort() {
     pending_.clear();
     marking_ = false;
