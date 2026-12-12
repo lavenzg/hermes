@@ -50,6 +50,7 @@
 #ifdef HERMES_ENABLE_SHARED_HEAP
 #include "hermes/VM/BoxedSharedObject.h"
 #include "hermes/VM/SharedHeap/SharedGC.h"
+#include "hermes/VM/SharedHeap/SharedValue.h"
 #endif
 
 #ifdef HERMESVM_INTERNAL_JAVASCRIPT_NATIVE
@@ -517,6 +518,49 @@ SharedGCCell *Runtime::registeredSharedCell(Handle<BoxedSharedObject> box) {
   if (!local || local->registeredBy_ != this || !sharedGC_)
     return nullptr;
   return local->getSharedCell();
+}
+
+PseudoHandle<BoxedSharedObject> Runtime::materializeSharedSlot(
+    SharedValue &slot,
+    const std::function<void()> *beforeReload) {
+  // Outside the lock a pointer may only identify an existing live root.
+  // Discard a miss before any allocation. Never dereference the guess.
+  {
+    auto *key = slot.getPointerOrNull();
+    if (!key)
+      return {};
+    if (auto *hit = findBoxForSharedCell(key))
+      return PseudoHandle<BoxedSharedObject>::create(hit);
+  }
+
+  struct : public Locals {
+    PinnedValue<BoxedSharedObject> box;
+  } lv;
+  LocalsRAII roots{*this, &lv};
+  lv.box = BoxedSharedObject::create(*this);
+  if (LLVM_UNLIKELY(beforeReload))
+    (*beforeReload)();
+  pruneSharedObjectBoxesIfNeeded();
+
+  SharedGCCell *cell;
+  {
+    std::lock_guard<std::mutex> lock(sharedGC_->mtx_);
+    // Slots are atomic and may change while G is held. G orders this load
+    // and registration together with respect to both marking boundaries.
+    cell = slot.getPointerOrNull();
+    if (!cell)
+      return {};
+    if (!sharedObjectBoxes_.count(cell)) {
+      lv.box->setSharedCell(cell);
+      registerSharedBoxLocked(cell, lv.box);
+      return PseudoHandle<BoxedSharedObject>::create(*lv.box);
+    }
+  }
+  // Only this thread can remove the key or run local GC. Resolve a hit
+  // with the local weak read barrier after releasing the group mutex.
+  auto *hit = findBoxForSharedCell(cell);
+  assert(hit && "pruned before reload");
+  return PseudoHandle<BoxedSharedObject>::create(hit);
 }
 
 void Runtime::pruneSharedObjectBoxes() {

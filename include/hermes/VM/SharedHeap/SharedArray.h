@@ -88,6 +88,8 @@ class SharedArray final
   }
 
   /// Access an element through a local, registered box for this array.
+  static PseudoHandle<BoxedSharedObject>
+  getElement(Runtime &runtime, Handle<BoxedSharedObject> owner, uint32_t index);
   static bool setElement(
       Runtime &runtime,
       Handle<BoxedSharedObject> owner,

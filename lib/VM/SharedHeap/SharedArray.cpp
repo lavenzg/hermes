@@ -11,6 +11,13 @@
 namespace hermes {
 namespace vm {
 
+PseudoHandle<BoxedSharedObject> SharedArray::getElement(
+    Runtime &runtime,
+    Handle<BoxedSharedObject> owner,
+    uint32_t index) {
+  return SharedSlot::load<SharedArray>(runtime, owner, index);
+}
+
 bool SharedArray::setElement(
     Runtime &runtime,
     Handle<BoxedSharedObject> owner,
