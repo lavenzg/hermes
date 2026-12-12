@@ -31,13 +31,26 @@ class BoxedSharedObject final : public JSObject {
     return cell->getKind() == CellKind::BoxedSharedObjectKind;
   }
 
-  /// Create a box, optionally bound to \p cell.
+#ifndef UNIT_TEST
+ private:
+  friend class Runtime;
+  friend class SharedGC;
+#endif
+  /// Create an unbound local wrapper.
   /// The parent is null, and a box is not extensible, so it stays null. That
   /// is what the shared struct spec requires anyway, and it is also what keeps
   /// a box clear of the negative-match cache.
+  static PseudoHandle<BoxedSharedObject> create(Runtime &runtime);
+
+#ifdef UNIT_TEST
   static PseudoHandle<BoxedSharedObject> create(
       Runtime &runtime,
-      SharedGCCell *cell = nullptr);
+      SharedGCCell *cell) {
+    auto box = create(runtime);
+    box->setSharedCell(cell);
+    return box;
+  }
+#endif
 
   /// \return the shared cell this box stands for, or null if it is not bound
   /// yet.
@@ -54,17 +67,15 @@ class BoxedSharedObject final : public JSObject {
     sharedCell_ = cell;
   }
 
-  BoxedSharedObject(
-      Runtime &runtime,
-      Handle<HiddenClass> clazz,
-      SharedGCCell *cell)
-      : JSObject(runtime, nullptr, *clazz), sharedCell_(cell) {}
+ public:
+  BoxedSharedObject(Runtime &runtime, Handle<HiddenClass> clazz)
+      : JSObject(runtime, nullptr, *clazz) {}
 
  private:
   /// Raw pointer to the cell in the shared heap. Local GC will not trace this.
   /// Instead, it's provided as roots to the collector of the shared heap. It
   /// can never be invalid as long as this boxed object is alive.
-  SharedGCCell *sharedCell_;
+  SharedGCCell *sharedCell_{nullptr};
 };
 
 } // namespace vm

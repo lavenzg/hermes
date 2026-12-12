@@ -34,6 +34,9 @@ namespace hermes {
 namespace vm {
 
 class Runtime;
+class BoxedSharedObject;
+template <typename T>
+class PseudoHandle;
 
 /// A heap shared by several Runtimes on several threads, holding cells that
 /// outlive any one Runtime.
@@ -400,6 +403,12 @@ class SharedGC {
 
   //===--------------------------------------------------------------------===//
   // Allocation and collection
+
+  /// Copy the arguments before local GC can run. T computes its size
+  /// from the same stable inputs used to construct it under the lock.
+  /// Prepare the local box before publishing the cell and root under mtx_.
+  template <typename T, typename... Args>
+  PseudoHandle<BoxedSharedObject> makeBoxed(Runtime &runtime, Args... args);
 
 #ifdef UNIT_TEST
   /// Allocate \p size bytes and construct a \p T into them with \p args.

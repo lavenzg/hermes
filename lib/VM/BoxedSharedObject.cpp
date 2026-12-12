@@ -41,11 +41,9 @@ const ObjectVTable BoxedSharedObject::vt{
     BoxedSharedObject::_checkAllOwnIndexedImpl,
 };
 
-PseudoHandle<BoxedSharedObject> BoxedSharedObject::create(
-    Runtime &runtime,
-    SharedGCCell *cell) {
+PseudoHandle<BoxedSharedObject> BoxedSharedObject::create(Runtime &runtime) {
   auto *box = runtime.makeAFixed<BoxedSharedObject>(
-      runtime, runtime.classBoxedSharedObject, cell);
+      runtime, runtime.classBoxedSharedObject);
   return JSObjectInit::initToPseudoHandle(runtime, box);
 }
 

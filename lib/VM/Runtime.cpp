@@ -541,9 +541,7 @@ void Runtime::registerSharedBoxLocked(
     SharedGCCell *cell,
     Handle<BoxedSharedObject> box) {
   assert(cell && "a box stands for a cell");
-  // BoxedSharedObject::create's cell argument defaults to null, so an unbound
-  // box is easy to produce and, once published here, is indistinguishable from
-  // a correctly bound one at every later unbox.
+  // Bind before publishing. Every key must identify a fully initialized box.
   assert(*box && "a null box is not a box");
   assert(
       box->getSharedCell() == cell &&
