@@ -84,6 +84,7 @@ set(RTSources
 if(HERMES_ENABLE_SHARED_HEAP)
   list(APPEND RTSources
     SharedGCCellTest.cpp
+    SharedAttachTest.cpp
     BoxedSharedObjectTest.cpp
     SharedArrayTest.cpp
     SharedGCTest.cpp
