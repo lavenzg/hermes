@@ -91,6 +91,7 @@ namespace vm {
 #ifdef HERMES_ENABLE_SHARED_HEAP
 class SharedGC;
 class SharedGCCell;
+class SharedValue;
 class BoxedSharedObject;
 #endif
 class CodeBlock;
@@ -1479,6 +1480,11 @@ class Runtime : public RuntimeBase, public HandleRootOwner {
       sharedObjectBoxes_;
   bool sharedObjectBoxesNeedPrune_{false};
 
+  /// SharedSlot passes the actual slot of a rooted, non-moving cell.
+  /// A snapshot of its contents would be stale after local allocation.
+  PseudoHandle<BoxedSharedObject> materializeSharedSlot(
+      SharedValue &slot,
+      const std::function<void()> *beforeReload);
   SharedGCCell *registeredSharedCell(Handle<BoxedSharedObject> box);
   void pruneSharedObjectBoxes();
   void registerSharedBoxLocked(SharedGCCell *cell, Handle<BoxedSharedObject> box);

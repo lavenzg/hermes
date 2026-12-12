@@ -20,6 +20,7 @@ namespace vm {
 class SharedSlot {
 #define SHARED_CELL_KIND(name) friend class name;
 #include "hermes/VM/CellKinds.def"
+  friend struct SharedHeapTestAccess;
 
   template <class Cell, class Key>
   static SharedValue *
@@ -28,6 +29,20 @@ class SharedSlot {
     if (!cell || !Cell::classof(cell))
       return nullptr;
     return static_cast<Cell *>(cell)->slotAt(key);
+  }
+
+  template <class Cell, class Key>
+  static PseudoHandle<BoxedSharedObject> load(
+      Runtime &runtime,
+      Handle<BoxedSharedObject> owner,
+      Key key,
+      const std::function<void()> *beforeReload = nullptr) {
+    auto *slot = resolve<Cell>(runtime, owner, key);
+    if (!slot)
+      return {};
+    // Local GC may move the box. Its handle keeps the non-moving owner
+    // and hence this exact slot alive through the locked reload.
+    return runtime.materializeSharedSlot(*slot, beforeReload);
   }
 
   template <class Cell, class Key>
