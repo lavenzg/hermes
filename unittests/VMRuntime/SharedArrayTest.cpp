@@ -110,15 +110,15 @@ TEST_F(SharedArrayTest, Elements_AreContiguousAfterTheHeader) {
   ASSERT_NE(nullptr, arr);
 
   EXPECT_EQ(
-      reinterpret_cast<char *>(arr) + sizeof(SharedArray),
-      reinterpret_cast<char *>(arr->begin()));
+      reinterpret_cast<const char *>(arr) + sizeof(SharedArray),
+      reinterpret_cast<const char *>(arr->begin()));
   EXPECT_EQ(kLength, static_cast<uint32_t>(arr->end() - arr->begin()));
   for (uint32_t i = 1; i < kLength; ++i)
     EXPECT_EQ(
         sizeof(SharedValue),
         static_cast<size_t>(
-            reinterpret_cast<char *>(arr->begin() + i) -
-            reinterpret_cast<char *>(arr->begin() + i - 1)));
+            reinterpret_cast<const char *>(arr->begin() + i) -
+            reinterpret_cast<const char *>(arr->begin() + i - 1)));
 }
 
 TEST_F(SharedArrayTest, Create_GivesTheCellRoomForItsElements) {
