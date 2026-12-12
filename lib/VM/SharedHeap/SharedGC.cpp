@@ -372,6 +372,28 @@ void SharedGC::beginCycle() {
   });
 }
 
+bool SharedGC::tryClose() {
+  assert(worklist_.empty());
+  std::lock_guard<std::mutex> lock(mtx_);
+  assert(barrier_.marking());
+  MarkAcceptor acceptor{*this};
+  if (!barrier_.tryClose(
+          [&](SharedGCCell *cell) { acceptor.accept(cell); },
+          [&] { return worklist_.empty(); }))
+    return false;
+  marksArePartial_ = false;
+  return true;
+}
+
+size_t SharedGC::collect() {
+  std::lock_guard<std::mutex> cycleLock(cycleMtx_);
+  beginCycle();
+  do {
+    drainMarkWorklist();
+  } while (!tryClose());
+  return sweep();
+}
+
 void SharedGC::abortCycle() {
   std::lock_guard<std::mutex> lock(mtx_);
   assert(barrier_.marking());
